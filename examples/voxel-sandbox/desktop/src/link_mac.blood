@@ -1,0 +1,246 @@
+namespace isles
+
+// Darwin AF_UNIX. Only the random prefix is public in /tmp. Pairing
+// requires the full UUID and the same effective user on both ends.
+priv struct ExternalLink {
+    listener:i32=-1
+    peer:i32=-1
+    code:str=""
+    paired:bool=false
+    incoming:Vec<u8>=[]
+    expires:u64=0
+}
+priv fn link_address(code:str,header:bool)->Vec<u8> {
+    let raw=std.bytes.of_str(code)
+    if raw.len()!=36 {return []}
+    let path:Vec<u8>=[]
+    if header {path.push(106);path.push(1)}
+    for c in std.bytes.of_str("/tmp/tidefall-") {path.push(c)}
+    for i in 0..8 {
+        let c=raw[i]
+        if !(c>=48 && c<=57 || c>=65 && c<=70) {return []}
+        path.push(c)
+    }
+    for _ in path.len()..106 {path.push(0)}
+    path
+}
+priv fn link_ready(fd:i32,ms:i32)->bool needs {Mac} {
+    let info=AgentPoll{fd,events:1,revents:0}
+    Mac.poll_fd(mut info,1,ms)>0 && info.revents!=0
+}
+priv fn link_safe(fd:i32)->bool needs {Mac} {
+    let uid=0u32;let gid=0u32;let yes=1i32
+    Mac.link_peer(fd,mut uid,mut gid)==0 && uid==Mac.link_uid() &&
+        Mac.link_option(fd,65535,0x1022,mut yes,4)==0
+}
+priv fn link_send(fd:i32,s:str)->bool needs {Mac} {
+    let b=std.bytes.of_str(s)
+    Mac.link_send(fd,b,b.len(),128)==b.len().to_i64()
+}
+priv fn close_link(mut l:ExternalLink) needs {Mac} {
+    if l.listener>=0 {
+        let _=Mac.link_close(l.listener)
+        let _=Mac.link_unlink(link_address(l.code,false))
+    }
+    if l.peer>=0 {let _=Mac.link_close(l.peer)}
+    l=ExternalLink{}
+}
+priv fn start_link(mut l:ExternalLink,code:str)->bool needs {Mac} {
+    let addr=link_address(code,true)
+    if addr.len()!=106 {return false}
+    let fd=Mac.link_socket(1,1,0)
+    if fd<0 {return false}
+    if Mac.link_bind(fd,addr,106)!=0 {let _=Mac.link_close(fd);return false}
+    l.listener=fd;l.code=code.clone()
+    Mac.link_listen(fd,1)==0
+}
+@derive(std.Json)
+priv struct LinkAnswer {
+    status:str
+    turn:str=""
+    prompt:str=""
+    selected:str=""
+    count:u32=0
+    surface:str=""
+    allow_place:bool=false
+}
+priv fn link_action(mut a:Assistant,g:Game,op:u8,token:str)->LinkAnswer {
+    if !a.connected || !a.typing || a.pending=="" {return LinkAnswer{status:"idle"}}
+    let hit=aim(g)
+    let m=material(g.slot)
+    let surface=if hit is .Some(h) {block_name(h.surface.to_u64())}else{"NONE"}
+    let place=a.permit && hit.is_some() && g.stock[m]>0
+    if op==78 {
+        return LinkAnswer{status:"request",turn:a.pending.clone(),prompt:a.prompt.clone(),selected:block_name(m),count:g.stock[m],surface,allow_place:place}
+    }
+    if token!=a.pending {return LinkAnswer{status:"stale"}}
+    if op==73 {
+        a.message="${block_name(m)}  ${g.stock[m]}    TARGET  $surface"
+    }else if op==80 && place {
+        a.preview=hit
+        a.message="PLACE ONE ${block_name(m)} ON $surface"
+    }else{return LinkAnswer{status:"denied"}}
+    a.pending=""
+    LinkAnswer{status:if op==80 {"awaiting_player"}else{"inspected"}}
+}
+priv fn end_link(mut l:ExternalLink,mut a:Assistant)->bool needs {Mac} {
+    close_link(mut l);disconnect(mut a);a.message="EXTERNAL MCP DISCONNECTED"
+    true
+}
+// One fixed 37-byte frame per game iteration. Never wait on the game thread.
+priv fn poll_link(mut l:ExternalLink,mut a:Assistant,g:Game,panel_open:bool)->bool needs {Mac} {
+    if !a.external_peer && a.pairing=="" {
+        if l.listener>=0 {close_link(mut l)}
+        return false
+    }
+    let now=std.perf.now_ns()
+    if a.pairing!="" {
+        if !panel_open || now>=a.deadline {return end_link(mut l,mut a)}
+        if l.code!=a.pairing {
+            close_link(mut l)
+            if !start_link(mut l,a.pairing) {return end_link(mut l,mut a)}
+        }
+    }
+    if a.pending!="" && now>=a.deadline {a.pending="";a.message="MCP REQUEST TIMED OUT";return true}
+    if l.peer<0 {
+        if !link_ready(l.listener,0) {return false}
+        l.peer=Mac.link_accept(l.listener,0,0)
+        if l.peer<0 || !link_safe(l.peer) {return end_link(mut l,mut a)}
+        l.expires=now+3000000000
+    }
+    if !l.paired && now>=l.expires {return end_link(mut l,mut a)}
+    if !link_ready(l.peer,0) {return false}
+    let data=[0u8;37]
+    let n=Mac.link_recv(l.peer,mut data,37-l.incoming.len(),128)
+    if n<=0 {return end_link(mut l,mut a)}
+    for i in 0..n.to_u64() {l.incoming.push(data[i])}
+    if l.incoming.len()<37 {return false}
+    let op=l.incoming[0]
+    let b=std.bytes.Bytes.with_capacity(36)
+    for i in 1..37 {b.push_bytes([l.incoming[i]])}
+    l.incoming=[]
+    let token=try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>return end_link(mut l,mut a)}
+    let reply=if !l.paired {
+        if op!=72 || token!=l.code {return end_link(mut l,mut a)}
+        l.paired=true;a.external_peer=true;a.pairing="";a.connected=true;a.message="EXTERNAL PEER / MODEL UNVERIFIED"
+        LinkAnswer{status:"paired"}
+    }else{link_action(mut a,g,op,token)}
+    if !link_send(l.peer,"${std.json.encode(reply)}\n") {return end_link(mut l,mut a)}
+    op!=78
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkRequest {op:str,turn:str=""}
+priv fn exchange(fd:i32,message:str)->Option<LinkAnswer> needs {Mac} {
+    if std.bytes.of_str(message).len()!=37 || !link_send(fd,message) {return .None}
+    let b=std.bytes.Bytes.with_capacity(1024)
+    let end=std.perf.now_ns()+3000000000
+    let used=0u64
+    while used<1024 && std.perf.now_ns()<end && link_ready(fd,3000) {
+        let data=[0u8;1024]
+        let n=Mac.link_recv(fd,mut data,1024-used,128)
+        if n<=0 {return .None}
+        used+=n.to_u64()
+        for i in 0..n.to_u64() {
+            if data[i]==10 {
+                let raw=try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>return .None}
+                return try {.Some(std.json.decode<LinkAnswer>(raw)?)} catch {std.json.Bad{..}=>.None}
+            }
+            b.push_bytes([data[i]])
+        }
+    }
+    .None
+}
+priv fn external_stdio(code:str)->u8 needs {Mac,std.sys.Stdio} {
+    let addr=link_address(code,true)
+    if addr.len()!=106 {return 2}
+    let fd=Mac.link_socket(1,1,0)
+    if fd<0 {return 2}
+    defer {let _=Mac.link_close(fd)}
+    if Mac.link_connect(fd,addr,106)!=0 || !link_safe(fd) {return 2}
+    let .Some(hello)=exchange(fd,"H$code") else {return 2}
+    if hello.status!="paired" {return 2}
+    try {
+        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"required":["op"],"properties":{"op":{"type":"string","enum":["next","wait","inspect","place"]},"turn":{"type":"string","maxLength":36}}}"#)?
+        let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("tidefall","Call wait before gameplay for a request (up to 25s), or next for an immediate check. If idle, stop. Echo its turn in inspect to answer or place to propose one selected block if allowed. Player must confirm.",move schema)])?
+        let session=mcp.Session.new(mcp.Session.Config.new("tidefall-link","1.0.0"),move catalog)?
+        let runner=mcp.stdio.Runner.new()
+        let calls=0u64
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call)=>{
+                    calls+=1
+                    if calls>512 {return 3}
+                    let result=match try call.decode<LinkRequest>() {
+                        .Ok(args)=>{
+                            let wire=if (args.op=="next" || args.op=="wait") && args.turn=="" {"N00000000-0000-0000-0000-000000000000"}else if args.op=="inspect" {"I${args.turn}"}else if args.op=="place" {"P${args.turn}"}else{""}
+                            if call.name!="tidefall" || std.bytes.of_str(wire).len()!=37 {mcp.Tool.Result.error("invalid_arguments")}else{
+                                let .Some(reply)=exchange(fd,wire) else {return 2}
+                                if args.op=="wait" {
+                                    let deadline=std.perf.now_ns()+25000000000
+                                    while reply.status=="idle" && std.perf.now_ns()<deadline {
+                                        let _=Mac.sleep(250000)
+                                        let .Some(next)=exchange(fd,wire) else {return 2}
+                                        reply=move next
+                                    }
+                                }
+                                mcp.Tool.Result.structured(reply) ?? mcp.Tool.Result.error("encoding")
+                            }
+                        },
+                        .Err(_)=>mcp.Tool.Result.error("invalid_arguments"),
+                    }
+                    let _=session.reply_tool(call.id,move result)
+                },
+                _=>(),
+            }
+        }
+        0
+    } catch {mcp.Error{..}=>1,mcp.stdio.Error{..}=>1}
+}
+
+test "external MCP rejects wrong codes and canceled turns and conserves a confirmed placement" {
+    provide {Mac} {
+        let pool=Mac.pool();defer Mac.drain(pool)
+        let .Some(g)=begin() else {assert false;return}
+        let l=ExternalLink{}
+        defer close_link(mut l)
+        for pass in 0..2 {
+            let code=nonce()
+            let a=Assistant{provider:7,pairing:code.clone(),deadline:std.perf.now_ns()+3000000000}
+            assert !poll_link(mut l,mut a,g,true)
+            let fd=Mac.link_socket(1,1,0)
+            defer {let _=Mac.link_close(fd)}
+            assert fd>=0 && Mac.link_connect(fd,link_address(code,true),106)==0 && link_safe(fd)
+            assert link_send(fd,if pass==0 {"H${nonce()}"}else{"H$code"})
+            assert poll_link(mut l,mut a,g,true)
+            if pass==0 {assert !a.connected && l.peer<0;continue}
+            assert a.connected && a.external_peer && !a.permit
+            let start=std.perf.now_ns()
+            for _ in 0..10000 {assert !poll_link(mut l,mut a,g,false)}
+            assert std.perf.now_ns()-start<1000000000
+            g.pitch= -1.51
+            let stock=g.stock
+            let .Some(h)=aim(g) else {assert false;return}
+            for _ in 0..tidefall.work(h.surface.to_u32(),0).to_u64() {let _=edit(mut g,false)}
+            assert collect_fragments(mut g)
+            for slot in 0..11 {if material(slot)==h.surface.to_u64() {g.slot=slot}}
+            let turn=nonce()
+            a.typing=true;a.prompt="BUILD HERE";a.pending=turn.clone()
+            assert link_action(mut a,g,78,"").prompt=="BUILD HERE"
+            assert link_action(mut a,g,80,turn).status=="denied"
+            clear_turn(mut a)
+            assert link_action(mut a,g,80,turn).status=="idle"
+            a.typing=true;a.permit=true;a.pending=nonce()
+            assert link_action(mut a,g,80,turn).status=="stale"
+            let valid=a.pending.clone()
+            assert link_action(mut a,g,80,valid).status=="awaiting_player"
+            assert terrain(g.wild.session,h.x,h.y,h.z)==0
+            assert confirm_plan(mut a,mut g) && !confirm_plan(mut a,mut g)
+            let .Some(saved)=encode_game(g) else {assert false;return}
+            let .Some(copy)=unpack_trail(saved) else {assert false;return}
+            assert copy.stock==stock && terrain(copy.wild.session,h.x,h.y,h.z)==h.surface
+            disconnect(mut a)
+            assert !poll_link(mut l,mut a,g,false) && l.peer<0
+        }
+    }
+}

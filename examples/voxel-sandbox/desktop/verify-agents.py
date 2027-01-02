@@ -81,3 +81,50 @@ no_actor = run(dict(v, companion_available=False), [hello, ready, request(3, "co
 assert no_actor.returncode == 0
 assert json.loads(no_actor.stdout.splitlines()[-1])["result"]["isError"]
 print("single inventory authority / malformed shared stock / unavailable actor PASS")
+
+
+def check_external_stdio():
+    """Use a temporary game-side socket. Native tests cover the real world transaction."""
+    import socket
+    import threading
+
+    code = str(uuid.uuid4()).upper()
+    turn = str(uuid.uuid4()).upper()
+    path = "/tmp/tidefall-" + code[:8]
+    frames = []
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.settimeout(5)
+        listener.bind(path)
+        try:
+            listener.listen(1)
+
+            def serve():
+                with listener.accept()[0] as peer:
+                    peer.settimeout(5)
+                    for response in [dict(status="paired"), dict(status="idle"),
+                                     dict(status="request", prompt="BUILD HERE", turn=turn),
+                                     dict(status="awaiting_player")]:
+                        frame = peer.recv(37, socket.MSG_WAITALL)
+                        frames.append(frame.decode())
+                        peer.sendall((json.dumps(response) + "\n").encode())
+
+            server = threading.Thread(target=serve, daemon=True)
+            server.start()
+            messages = [hello, ready, listing, request(3, "wait"),
+                        request(4, "place", turn=turn, x=7), request(5, "place", turn=turn)]
+            proc = subprocess.run([str(exe)], env={"TIDEFALL_LINK": code},
+                                  input="\n".join(map(json.dumps, messages)) + "\n",
+                                  text=True, capture_output=True, timeout=8, check=True)
+            server.join(timeout=5)
+            replies = {v["id"]: v["result"] for v in map(json.loads, proc.stdout.splitlines())}
+            assert replies[3]["structuredContent"]["prompt"] == "BUILD HERE"
+            assert replies[4]["isError"]
+            assert replies[5]["structuredContent"]["status"] == "awaiting_player"
+            assert frames == ["H" + code, "N" + str(uuid.UUID(int=0)),
+                              "N" + str(uuid.UUID(int=0)), "P" + turn]
+        finally:
+            Path(path).unlink(missing_ok=True)
+    print("external stdio pairing / wait / coordinate denial / proposal PASS")
+
+
+check_external_stdio()

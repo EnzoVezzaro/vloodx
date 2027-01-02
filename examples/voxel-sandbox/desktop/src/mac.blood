@@ -8,6 +8,18 @@ priv extern service Mac {
     @objc("defaultManager") fn manager(o:Obj)->Obj
     @objc("isExecutableFileAtPath:") fn executable_file(o:Obj,p:Obj)->u8
     @objc("fileDescriptor") fn file_descriptor(o:Obj)->i32
+    fn link_socket(domain:i32,kind:i32,protocol:i32)->i32="socket"
+    fn link_bind(fd:i32,@ptr addr:[u8],size:u32)->i32="bind"
+    fn link_connect(fd:i32,@ptr addr:[u8],size:u32)->i32="connect"
+    fn link_listen(fd:i32,n:i32)->i32="listen"
+    fn link_accept(fd:i32,addr:u64,size:u64)->i32="accept"
+    fn link_unlink(@ptr path:[u8])->i32="unlink"
+    fn link_peer(fd:i32,mut uid:u32,mut gid:u32)->i32="getpeereid"
+    fn link_uid()->u32="geteuid"
+    fn link_close(fd:i32)->i32="close"
+    fn link_option(fd:i32,level:i32,name:i32,mut value:i32,size:u32)->i32="setsockopt"
+    fn link_send(fd:i32,@ptr bytes:[u8],n:u64,flags:i32)->i64="send"
+    fn link_recv(fd:i32,@ptr mut bytes:[u8],n:u64,flags:i32)->i64="recv"
     fn poll_fd(mut info:AgentPoll,n:u32,timeout:i32)->i32="poll"
     fn read_fd(fd:i32,@ptr mut bytes:[u8],count:u64)->i64="read"
     @objc_class("NSBundle") fn bundles()->Obj

@@ -63,6 +63,8 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
     let last_amount=256u64
     let assistant=Assistant{}
     let job:Option<Turn>=.None
+    let link=ExternalLink{}
+    defer close_link(mut link)
     defer stop_turn(mut job)
     let controls=false
     let from_play=false
@@ -93,6 +95,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
         let frame=Mac.pool()
         defer Mac.drain(frame)
         let accept=false
+        if poll_link(mut link,mut assistant,g,controls && page==3) {dirty=true}
         if poll_turn(mut job,mut assistant,g) {dirty=true}
         let bounds=Mac.bounds(container)
         let fitted=fit_viewport(bounds.w,bounds.h)
@@ -181,7 +184,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                     dirty=true
                 } else if !active {
                     if controls && page==3 {
-                        let button=if key==123 {7u64}else if key==124 {8u64}else if key==35 {3u64}else if key==36 {4u64}else{0u64}
+                        let button=if key==123 {7u64}else if key==124 {8u64}else if key==35 {3u64}else if key==46 {9u64}else if key==36 {4u64}else{0u64}
                         if button!=0 {
                             agent_setting(mut assistant,mut job,button,g,home)
                             dirty=true;continue
@@ -516,6 +519,7 @@ priv fn uncapture() needs {Mac} {
     Mac.show(Mac.cursor())
 }
 pub fn main()->u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs} {
+    if std.sys.Env.var("TIDEFALL_LINK") is .Some(code) {provide {Mac} {return external_stdio(code)}}
     if std.sys.Env.var("TIDEFALL_AGENT_VIEW") is .Some(raw) {return agent_server(raw)}
     provide {Mac,std.tasks.PoolTasks} {run()}
 }

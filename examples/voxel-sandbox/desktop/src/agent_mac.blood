@@ -140,6 +140,10 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
             // Ignore global MCP config/plugins and disable shell, subagents,
             // web search and user rules; authentication remains CLI-owned.
             for arg in ["-a","never","exec","--ignore-user-config","--ignore-rules","--ephemeral","--no-read-memories","--no-subagents","--web-search","disabled","--disable","plugins","--disable","shell_tool","--disable","unified_exec","--sandbox","read-only","--skip-git-repo-check","-c"] {Mac.append(args,ns(arg))}
+            // Noninteractive exec cannot prompt. Allow only the ephemeral
+            // snapshot/proposal tool. World edits still require in-game Y.
+            Mac.append(args,ns("mcp_servers.tidefall.tools.tidefall.approval_mode=\"approve\""))
+            Mac.append(args,ns("-c"))
             Mac.append(args,ns("mcp_servers.tidefall.command=${std.json.encode(path)}"))
             Mac.append(args,ns("-c"));Mac.append(args,ns("mcp_servers.tidefall.env.TIDEFALL_AGENT_VIEW=${std.json.encode(snapshot)}"))
             Mac.append(args,ns("-"))
@@ -273,7 +277,7 @@ priv fn poll_turn(mut job:Option<Turn>,mut a:Assistant,g:Game)->bool needs {Mac,
 }
 
 priv fn agent_setting(mut a:Assistant,mut job:Option<Turn>,button:u64,g:Game,home:str) needs {Mac,std.sys.Fs} {
-    if button==0 {return}
+    if button==0 || (button==9 && (a.provider==0 || a.connected || job.is_some())) {return}
     if job.is_some() {stop_turn(mut job);disconnect(mut a);return}
     if button>=100 || button==5 || button==6 || button==7 || button==8 {
         disconnect(mut a)
@@ -283,14 +287,18 @@ priv fn agent_setting(mut a:Assistant,mut job:Option<Turn>,button:u64,g:Game,hom
         clear_turn(mut a)
         a.permit=!a.permit
     }else if a.connected {disconnect(mut a)}else{
-        if provider_driver(a.provider)==255 {a.message="NO SAFE MCP ADAPTER";return}
+        if button==9 || a.pairing!="" || provider_driver(a.provider)==255 {
+            if a.pairing!="" {disconnect(mut a);return}
+            a.pairing=nonce();a.deadline=std.perf.now_ns()+120000000000
+            return
+        }
         job=launch_turn(a,g,home)
         if job.is_none() {a.message="CLIENT UNAVAILABLE"}
     }
 }
 priv fn agent_key(mut a:Assistant,mut job:Option<Turn>,mut g:Game,key:u64,e:Obj,home:str) needs {Mac,std.sys.Fs} {
     if key==53 {stop_turn(mut job);clear_turn(mut a);return}
-    if job.is_some() {return}
+    if job.is_some() || a.pending!="" {return}
     if a.preview.is_some() || a.actions.len()>0 {
         if key==16 {
             let companion=a.actions.len()>0
@@ -303,6 +311,10 @@ priv fn agent_key(mut a:Assistant,mut job:Option<Turn>,mut g:Game,key:u64,e:Obj,
         if a.provider==0 && agent_op(a.prompt)=="" {a.message="TRY INSPECT OR BUILD";return}
         if a.provider==0 && agent_op(a.prompt)=="place" && !a.permit {a.message="READ ONLY / ENABLE PLANS IN AGENTS";return}
         a.message=""
+        if a.external_peer {
+            a.pending=nonce();a.deadline=std.perf.now_ns()+60000000000
+            return
+        }
         job=launch_turn(a,g,home)
         if job.is_none() {a.message="CLIENT UNAVAILABLE"}
         return
